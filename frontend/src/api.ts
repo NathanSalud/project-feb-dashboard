@@ -90,7 +90,8 @@ export const getProducts = (dateFrom?: string, dateTo?: string, brand?: string) 
 export const getProductsRanked = (
   dateFrom?: string, dateTo?: string, platform?: string, account?: string, company?: string,
   brand?: string, category?: string, all?: boolean, inc?: boolean, byStore?: boolean,
-) => api.get('/dashboard/products-ranked', { params: { dateFrom, dateTo, platform, account, company, brand, category, all: all ? 'true' : undefined, includeInactive: incParam(inc), byStore: byStore ? 'true' : undefined } });
+  shopId?: string, byBrand?: boolean,
+) => api.get('/dashboard/products-ranked', { params: { dateFrom, dateTo, platform, account, company, brand, category, all: all ? 'true' : undefined, includeInactive: incParam(inc), byStore: byStore ? 'true' : undefined, shopId: shopId && shopId !== 'all' ? shopId : undefined, byBrand: byBrand ? 'true' : undefined } });
 
 export const getAccounts = () =>
   api.get('/dashboard/accounts');

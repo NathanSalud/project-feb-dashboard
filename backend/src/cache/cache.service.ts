@@ -1304,6 +1304,7 @@ private fetchDiscountsEnriched(company: string | null, brand?: string, category?
     from: string, to: string,
     company: string | null, platform: string | null, account: string | null,
     brand?: string, category?: string, cap = 50, includeInactive?: boolean, byStore?: boolean,
+    shopId?: string, byBrand?: boolean,
   ): Promise<any[]> {
     // `cap` is set server-side (50 for Top Products, 1000 for the "all assortment"
     // view) — never from raw user input — so it is safe to inline in the SQL.
@@ -1321,21 +1322,47 @@ private fetchDiscountsEnriched(company: string | null, brand?: string, category?
     if (company)  { where.push(`a.COMPANY_NAME = ?`); binds.push(company); }
     if (platform) { where.push(`a.PLATFORM = ?`);     binds.push(platform); }
     if (account)  { where.push(`a.ACCOUNT_NAME = ?`); binds.push(account); }
+    // Row 13: scope the ranking to a single marketplace store when a shop is picked.
+    if (shopId)   { where.push(`a.SHOP_ID = ?`);      binds.push(shopId); }
     // Brand/category: add the DIM_PRODUCTS join + filter only when one is active.
+    // By-brand mode also needs the join (to read BRAND_NAME).
     const bc = this.brandCatWhere(brand, category);
-    const dimJoin = bc.sql ? PRODUCT_DIM_JOIN : '';
+    const dimJoin = (bc.sql || byBrand) ? PRODUCT_DIM_JOIN : '';
     if (bc.sql) { where.push(bc.sql.replace(/^ AND /, '')); binds.push(...bc.binds); }
+    if (byBrand) {
+      // Row 35 "By brand": keep only real, sold brands — same cleanliness as the
+      // brand dropdown (drop NULL / placeholder brand tags), so SOB-per-brand is honest.
+      where.push(`p.BRAND_NAME IS NOT NULL`);
+      where.push(`p.BRAND_NAME != ''`);
+      where.push(`UPPER(TRIM(p.BRAND_NAME)) NOT IN ('NO BRAND','NOT AVAILABLE','UNKNOWN','N/A','NONE','UNBRANDED','NA','-')`);
+    }
     // Per-store breakdown: adds the shop (store) to the grain, so the same product
     // listed in several stores surfaces as one row per store — the "double listings
     // across different stores" the commercial team flagged — with the store id/name
     // and the store's SKU exposed (also what the export needs). Default view stays
     // merged by PRODUCT_NAME across stores/platforms.
-    const storeSelect = byStore ? 'a.SHOP_ID AS STORE_ID,\n        a.SHOP_NAME AS STORE,' : '';
-    const groupBy = byStore ? 'f.PRODUCT_NAME, a.SHOP_ID, a.SHOP_NAME' : 'f.PRODUCT_NAME';
+    // By-brand mode changes the grain to BRAND_NAME and overrides the per-store split.
+    const useStore = !!byStore && !byBrand;
+    const storeSelect = useStore ? 'a.SHOP_ID AS STORE_ID,\n        a.SHOP_NAME AS STORE,' : '';
+    const nameExpr = byBrand ? 'p.BRAND_NAME' : 'f.PRODUCT_NAME';
+    const groupBy = byBrand
+      ? 'p.BRAND_NAME'
+      : (useStore ? 'f.PRODUCT_NAME, a.SHOP_ID, a.SHOP_NAME' : 'f.PRODUCT_NAME');
+    // A brand row has no single SKU / listing, so null those columns out; otherwise
+    // expose a representative SKU + distinct-SKU count and the platform-side ids.
+    const skuSelect = byBrand
+      ? `CAST(NULL AS VARCHAR) AS PRODUCT_SKU,
+        0                     AS SKU_COUNT,
+        CAST(NULL AS VARCHAR) AS PLATFORM_SKU,
+        CAST(NULL AS VARCHAR) AS PRODUCT_ID`
+      : `ANY_VALUE(f.SELLER_SKU)      AS PRODUCT_SKU,
+        COUNT(DISTINCT f.SELLER_SKU)  AS SKU_COUNT,
+        ANY_VALUE(f.PLATFORM_SKU)     AS PLATFORM_SKU,
+        ANY_VALUE(f.PRODUCT_ID)       AS PRODUCT_ID`;
     const sql = `
       SELECT
         ${storeSelect}
-        f.PRODUCT_NAME,
+        ${nameExpr}                                                    AS PRODUCT_NAME,
         COUNT(DISTINCT IFF(${IS_VALID_SQL}, f.PLATFORM_ORDER_ID, NULL)) AS ORDERS,
         COUNT(IFF(${IS_VALID_SQL}, f.ORDER_ITEM_SK, NULL))             AS UNITS,
         ROUND(SUM(f.ORIGINAL_PRODUCT_PRICE), 2)                         AS REVENUE,
@@ -1343,17 +1370,7 @@ private fetchDiscountsEnriched(company: string | null, brand?: string, category?
               / NULLIF(COUNT(IFF(${IS_VALID_SQL}, f.ORDER_ITEM_SK, NULL)), 0), 2) AS ASP,
         COUNT(DISTINCT f.PLATFORM)                                      AS PLATFORM_COUNT,
         ANY_VALUE(f.PLATFORM)                                           AS PLATFORM,
-        -- SKU code for the Top Products table. Rows are merged by PRODUCT_NAME across
-        -- SKUs/platforms, so expose a representative SKU plus a distinct-SKU count the
-        -- UI can use to flag a name that spans more than one SKU.
-        ANY_VALUE(f.SELLER_SKU)                                         AS PRODUCT_SKU,
-        COUNT(DISTINCT f.SELLER_SKU)                                    AS SKU_COUNT,
-        -- Platform-side identifiers for the export (commercial request): the
-        -- platform's own SKU (Lazada SKU / TikTok SKU; Shopee leaves it "N/A") and
-        -- the platform product/variation ID. Representative values per merged row;
-        -- in by-store mode the grain is one store so they are exact for that listing.
-        ANY_VALUE(f.PLATFORM_SKU)                                       AS PLATFORM_SKU,
-        ANY_VALUE(f.PRODUCT_ID)                                         AS PRODUCT_ID
+        ${skuSelect}
       FROM GDEC_ANALYTICS.DATA_QUALITY_RECOVERY.FACT_PLATFORM_ORDER_ITEMS_ENRICHED f
       INNER JOIN GDEC_DATAMART.GOLD_SCHEMA.DIM_MARKETPLACE_ACCOUNTS a ON f.SHOP_ID = a.SHOP_ID AND ${ONBOARD_FLOOR_SQL}
       ${dimJoin}
@@ -1414,7 +1431,7 @@ private fetchDiscountsEnriched(company: string | null, brand?: string, category?
   // other admin loads.
   async getProductsRanked(
     companyName: string, isAdmin: boolean,
-    opts: { dateFrom?: string; dateTo?: string; platform?: string; account?: string; company?: string; brand?: string; category?: string; all?: boolean; includeInactive?: boolean; byStore?: boolean },
+    opts: { dateFrom?: string; dateTo?: string; platform?: string; account?: string; company?: string; brand?: string; category?: string; all?: boolean; includeInactive?: boolean; byStore?: boolean; shopId?: string; byBrand?: boolean },
   ): Promise<any[]> {
     const from = opts.dateFrom || '2023-01-01';
     const to   = opts.dateTo   || new Date().toISOString().slice(0, 10);
@@ -1427,9 +1444,11 @@ private fetchDiscountsEnriched(company: string | null, brand?: string, category?
     const category = opts.category && opts.category !== 'all' ? opts.category : undefined;
     const cap = opts.all ? 1000 : 50;  // "all assortment" view lifts the Top-50 cap
     const inc = !!opts.includeInactive;
-    const byStore = !!opts.byStore;
-    const key = JSON.stringify({ c: effCompany ?? '*', from, to, p: platform ?? '*', a: account ?? '*', b: brand ?? '*', cat: category ?? '*', cap, inc, bs: byStore });
-    const run = () => this.fetchProductsRanked(from, to, effCompany, platform, account, brand, category, cap, inc, byStore);
+    const byBrand = !!opts.byBrand;
+    const byStore = !!opts.byStore && !byBrand; // by-brand overrides the per-store split
+    const shopId = opts.shopId && opts.shopId !== 'all' ? opts.shopId : undefined; // row 13 store scope
+    const key = JSON.stringify({ c: effCompany ?? '*', from, to, p: platform ?? '*', a: account ?? '*', b: brand ?? '*', cat: category ?? '*', cap, inc, bs: byStore, bb: byBrand, sid: shopId ?? '*' });
+    const run = () => this.fetchProductsRanked(from, to, effCompany, platform, account, brand, category, cap, inc, byStore, shopId, byBrand);
     const fetchFn = (isAdmin && !effCompany) ? () => this.runExclusive(run) : run;
     return this.loadWithCache(
       this.productsRankedCache, this.productsRankedInflight, key, fetchFn, 'products-ranked',

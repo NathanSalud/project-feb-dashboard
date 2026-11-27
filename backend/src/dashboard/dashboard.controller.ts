@@ -76,9 +76,11 @@ export class DashboardController {
     @Query('all') all?: string,
     @Query('includeInactive') includeInactive?: string,
     @Query('byStore') byStore?: string,
+    @Query('shopId') shopId?: string,
+    @Query('byBrand') byBrand?: string,
   ) {
     return this.dashboardService.getProductsRanked(req.user.companyName, req.user.isAdmin, {
-      dateFrom, dateTo, platform, account, company, brand, category, all: all === 'true', includeInactive: includeInactive === 'true', byStore: byStore === 'true',
+      dateFrom, dateTo, platform, account, company, brand, category, all: all === 'true', includeInactive: includeInactive === 'true', byStore: byStore === 'true', shopId, byBrand: byBrand === 'true',
     });
   }
 

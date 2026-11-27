@@ -79,6 +79,7 @@ export default function Dashboard() {
   const [cPlat, setCPlat]         = useState<string>(savedFilters.cPlat ?? 'all');
   const [cBrand, setCBrand]       = useState<string>(savedFilters.cBrand ?? 'all');
   const [cCategory, setCCategory] = useState<string>(savedFilters.cCategory ?? 'all');
+  const [cStore, setCStore]       = useState<string>(savedFilters.cStore ?? 'all'); // row 13: Data-Tables store (shop) filter
   const [dateFrom, setDateFrom]   = useState<string>(savedFilters.dateFrom ?? '2023-01-01');
   // End date starts at the saved value, else today; the snap effect below only
   // moves it to the latest day present when there is NO saved range.
@@ -117,6 +118,7 @@ export default function Dashboard() {
   // in multiple stores then shows one row per store (store id/name + SKU exposed, and
   // carried into the CSV export). Off = merged across stores (default).
   const [prodByStore, setProdByStore] = useState(false);
+  const [prodByBrand, setProdByBrand] = useState(false); // row 35: group Top Products by brand (adds SOB per brand)
   // Store scope: Active stores only (default) vs All historical stores — the latter
   // includes closed/inactive shops' real past sales (better historical completeness,
   // more accurate trends & YoY). Persisted with the other filters.
@@ -176,8 +178,8 @@ export default function Dashboard() {
   // is already filtered — no client-side re-filter needed, and it tracks the
   // scorecard date range the same way the trend charts do.
   const { data: products = [], isFetching: pFetch } = useQuery({
-    queryKey: ['products-ranked', qDateFrom, qDateTo, cPlat, cAcc, cCompany, cBrand, cCategory, prodShowAll, includeInactive, prodByStore],
-    queryFn: () => getProductsRanked(qDateFrom, qDateTo, cPlat, cAcc, cCompany, cBrand, cCategory, prodShowAll, includeInactive, prodByStore).then(r => r.data),
+    queryKey: ['products-ranked', qDateFrom, qDateTo, cPlat, cAcc, cCompany, cBrand, cCategory, prodShowAll, includeInactive, prodByStore, cStore, prodByBrand],
+    queryFn: () => getProductsRanked(qDateFrom, qDateTo, cPlat, cAcc, cCompany, cBrand, cCategory, prodShowAll, includeInactive, prodByStore, cStore, prodByBrand).then(r => r.data),
     placeholderData: keepPreviousData,
   });
   // 'custom' = use the dashboard's From/To range on Sales by Province (feedback #25);
@@ -337,6 +339,28 @@ export default function Dashboard() {
 
   const platforms = [...new Set(kpis.map((k: any) => k.PLATFORM))] as string[];
   const accounts  = [...new Set(kpis.map((k: any) => k.ACCOUNT_NAME))] as string[];
+
+  // Row 13: stores (marketplace shops) in the active scope, for the Data-Tables store
+  // filter. Built from the shops dimension, cascaded by the active company/account/platform.
+  const storeOptions = (() => {
+    const seen = new Set<string>();
+    const out: { id: string; name: string; platform: string }[] = [];
+    (shops as any[]).forEach((s: any) => {
+      if (cCompany !== 'all' && s.COMPANY_NAME !== cCompany) return;
+      if (cAcc !== 'all' && s.ACCOUNT_NAME !== cAcc) return;
+      if (cPlat !== 'all' && s.PLATFORM !== cPlat) return;
+      const id = String(s.SHOP_ID || '');
+      if (!id || id === '—' || seen.has(id)) return;
+      seen.add(id);
+      out.push({ id, name: s.SHOP_NAME || id, platform: s.PLATFORM });
+    });
+    return out.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  })();
+  // Reset the store filter if the active scope no longer contains the chosen shop.
+  useEffect(() => {
+    if (cStore !== 'all' && storeOptions.length > 0 && !storeOptions.some(s => s.id === cStore)) setCStore('all');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cCompany, cAcc, cPlat, storeOptions.length]);
 
   // Admin-only drill-down: distinct companies, and accounts cascaded to the
   // currently selected company (so the account list stays scoped, not a flat
@@ -566,9 +590,11 @@ export default function Dashboard() {
 
   // Shop Performance view: search (shop name / ID) + optional column sort.
   const shopRowsView = sortData(
-    shopRows.filter((s: any) => !tableSearchLc ||
-      String(s.SHOP_NAME || '').toLowerCase().includes(tableSearchLc) ||
-      String(s.SHOP_ID   || '').toLowerCase().includes(tableSearchLc)),
+    shopRows.filter((s: any) =>
+      (cStore === 'all' || String(s.SHOP_ID) === cStore) &&          // row 13: store filter
+      (!tableSearchLc ||
+        String(s.SHOP_NAME || '').toLowerCase().includes(tableSearchLc) ||
+        String(s.SHOP_ID   || '').toLowerCase().includes(tableSearchLc))),
     sortCol);
 
   // Top Products view: add SOB (share of total GMV for the active scope), then
@@ -1026,7 +1052,7 @@ export default function Dashboard() {
                 {activeTab === 'breakdown' ? 'Account & Platform Breakdown' : activeTab === 'shops' ? 'Shop Performance' : activeTab === 'products' ? 'Top Products' : 'Inventory & Days of Inventory'}
               </div>
               <div style={{ fontSize: 10.5, color: TEXT3, marginTop: 2 }}>
-                {activeTab === 'breakdown' ? 'GMV, orders and AOV · filtered period' : activeTab === 'shops' ? 'GMV, orders and AOV · filtered period' : activeTab === 'products' ? (prodShowAll ? 'All products by GMV · filtered period' : 'Top 50 products by GMV · filtered period') : 'Current stock levels vs. 90-day order velocity · independent of date filters · inventory is at warehouse-customer grain; accounts sharing a warehouse customer show combined inventory'}
+                {activeTab === 'breakdown' ? 'GMV, orders and AOV · filtered period' : activeTab === 'shops' ? 'GMV, orders and AOV · filtered period' : activeTab === 'products' ? (prodByBrand ? 'By brand · Share of Business (SOB) per brand · filtered period' : prodShowAll ? 'All products by GMV · filtered period' : 'Top 50 products by GMV · filtered period') : 'Current stock levels vs. 90-day order velocity · independent of date filters · inventory is at warehouse-customer grain; accounts sharing a warehouse customer show combined inventory'}
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1038,11 +1064,26 @@ export default function Dashboard() {
               </button>
             )}
             {activeTab === 'products' && (
-              <button onClick={() => { setProdByStore(v => !v); setSortCol(''); }}
+              <button onClick={() => { setProdByStore(v => { const n = !v; if (n) setProdByBrand(false); return n; }); setSortCol(''); }}
                 title={prodByStore ? 'One row per store — the same product shows separately for each store it is listed in' : 'Break the ranking down to the store level (and add store id + SKU to the export)'}
                 style={{ padding: '5px 12px', borderRadius: 8, border: `1px solid ${prodByStore ? TEAL : BORDER}`, fontSize: 11, fontFamily: 'inherit', cursor: 'pointer', background: prodByStore ? 'rgba(26,122,138,0.08)' : WHITE, color: prodByStore ? TEAL : TEXT2, whiteSpace: 'nowrap' as const }}>
                 {prodByStore ? 'By store ✓' : 'By store'}
               </button>
+            )}
+            {activeTab === 'products' && (
+              <button onClick={() => { setProdByBrand(v => { const n = !v; if (n) setProdByStore(false); return n; }); setSortCol(''); }}
+                title={prodByBrand ? 'Ranking grouped by brand, with Share of Business (SOB) per brand' : 'Group the ranking by brand and show Share of Business (SOB) per brand'}
+                style={{ padding: '5px 12px', borderRadius: 8, border: `1px solid ${prodByBrand ? TEAL : BORDER}`, fontSize: 11, fontFamily: 'inherit', cursor: 'pointer', background: prodByBrand ? 'rgba(26,122,138,0.08)' : WHITE, color: prodByBrand ? TEAL : TEXT2, whiteSpace: 'nowrap' as const }}>
+                {prodByBrand ? 'By brand ✓' : 'By brand'}
+              </button>
+            )}
+            {(activeTab === 'shops' || activeTab === 'products') && storeOptions.length > 1 && (
+              <select value={cStore} onChange={e => { setCStore(e.target.value); posthog.capture('dashboard_filter_updated', { filter: 'store' }); }}
+                title="Filter the table to a single store (shop)"
+                style={{ padding: '5px 10px', borderRadius: 8, border: `1px solid ${cStore !== 'all' ? TEAL : BORDER}`, fontSize: 11, fontFamily: 'inherit', color: cStore !== 'all' ? TEAL : TEXT2, background: WHITE, cursor: 'pointer', maxWidth: 220 }}>
+                <option value="all">All stores</option>
+                {storeOptions.map(s => <option key={s.id} value={s.id}>{s.name} ({s.platform})</option>)}
+              </select>
             )}
             {(activeTab === 'shops' || activeTab === 'products') && (
               <input value={tableSearch} onChange={e => setTableSearch(e.target.value)}
@@ -1158,7 +1199,7 @@ export default function Dashboard() {
                       Store {sortCol === 'STORE' ? (sortDir === 'asc' ? '▲' : '▼') : '⇅'}
                     </th>
                   )}
-                  {[['Product','PRODUCT_NAME'],['Platform','PLATFORM'],['SKU','PRODUCT_SKU'],['Orders','ORDERS'],['Units','UNITS'],['ASP','ASP'],['SOB','SOB'],['GMV','REVENUE'],['Inventory','INVENTORY']].map(([h,col],i) => (
+                  {[[prodByBrand ? 'Brand' : 'Product','PRODUCT_NAME'],['Platform','PLATFORM'],['SKU','PRODUCT_SKU'],['Orders','ORDERS'],['Units','UNITS'],['ASP','ASP'],['SOB','SOB'],['GMV','REVENUE'],['Inventory','INVENTORY']].map(([h,col],i) => (
                     <th key={h} onClick={() => handleSort(col)}
                       style={{ cursor: 'pointer', userSelect: 'none' as const, whiteSpace: 'nowrap' as const, fontSize: 9.5, color: TEXT3, fontWeight: 500, padding: '0 0 10px', borderBottom: `1px solid ${BORDER}`, textAlign: i>=3?'right' as const:'left' as const }}
                       title={col === 'SOB' ? 'Share of total GMV for the current filters' : col === 'INVENTORY' ? 'Current warehouse stock (WMS) for this SKU · all platforms' : undefined}>
